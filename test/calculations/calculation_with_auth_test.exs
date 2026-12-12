@@ -503,6 +503,45 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
     end
   end
 
+  defmodule Byline do
+    @moduledoc false
+    use Ash.Resource, data_layer: :embedded
+
+    relationships do
+      belongs_to :author, Author, public?: true, attribute_writable?: true, domain: Domain
+    end
+  end
+
+  defmodule BylineAuthorName do
+    @moduledoc false
+    use Ash.Resource.Calculation
+
+    @impl true
+    def load(_query, _opts, _context), do: [byline: [author: [:name]]]
+
+    @impl true
+    def calculate(records, _opts, _context) do
+      {:ok, Enum.map(records, &(&1.byline && &1.byline.author && &1.byline.author.name))}
+    end
+  end
+
+  defmodule CurrentBylineAuthorName do
+    @moduledoc false
+    use Ash.Resource.Calculation
+
+    @impl true
+    def load(_query, _opts, _context), do: [current_byline: {%{}, [author: [:name]]}]
+
+    @impl true
+    def calculate(records, _opts, _context) do
+      {:ok,
+       Enum.map(records, fn record ->
+         byline = record.current_byline
+         byline && byline.author && byline.author.name
+       end)}
+    end
+  end
+
   defmodule Post do
     @moduledoc false
     use Ash.Resource,
@@ -517,6 +556,7 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
     attributes do
       uuid_primary_key :id
       attribute :title, :string, public?: true
+      attribute :byline, Byline, public?: true
     end
 
     relationships do
@@ -593,6 +633,30 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
       calculate :trusted_loaded_author_name, :string, AuthorName do
         public? true
       end
+
+      calculate :byline_author_name, :string, BylineAuthorName do
+        public? true
+        authorize? true
+      end
+
+      calculate :other_byline_author_name, :string, BylineAuthorName do
+        public? true
+        authorize? true
+      end
+
+      calculate :current_byline, Byline, expr(byline) do
+        public? true
+      end
+
+      calculate :current_byline_author_name, :string, CurrentBylineAuthorName do
+        public? true
+        authorize? true
+      end
+
+      calculate :other_current_byline_author_name, :string, CurrentBylineAuthorName do
+        public? true
+        authorize? true
+      end
     end
 
     policies do
@@ -632,6 +696,7 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
         Post,
         %{
           title: "1",
+          byline: %{author_id: hidden_c.id},
           gated_author_id: g1.id,
           author_id: hidden_c.id,
           editor_id: visible_b.id,
@@ -645,6 +710,7 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
         Post,
         %{
           title: "2",
+          byline: %{author_id: visible_b.id},
           gated_author_id: g2.id,
           author_id: visible_b.id,
           editor_id: visible_b.id,
@@ -658,6 +724,7 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
         Post,
         %{
           title: "3",
+          byline: %{author_id: hidden_a.id},
           author_id: hidden_a.id,
           editor_id: visible_b.id,
           secret_author_id: secret_a.id
@@ -673,6 +740,19 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
   end
 
   defp titles(posts), do: Enum.map(posts, & &1.title)
+
+  # Every key under which a read keeps what it loaded for a calculation, anywhere in a term.
+  defp dependency_keys(%_{} = struct), do: struct |> Map.from_struct() |> dependency_keys()
+
+  defp dependency_keys(map) when is_map(map) do
+    Enum.flat_map(map, fn
+      {{:__calc_dep__, _} = key, _value} -> [key]
+      {_key, value} -> dependency_keys(value)
+    end)
+  end
+
+  defp dependency_keys(list) when is_list(list), do: Enum.flat_map(list, &dependency_keys/1)
+  defp dependency_keys(_), do: []
 
   describe "sort_input on a related field" do
     setup :create_posts
@@ -947,6 +1027,84 @@ defmodule Ash.Test.Resource.CalculationWithAuthTest do
                |> Ash.read!(authorize?: false)
                |> Ash.load!([:loaded_author_name], authorize?: true)
                |> Enum.map(& &1.loaded_author_name)
+    end
+
+    test "relationships they load through an embedded attribute are authorized" do
+      assert [nil, "b", nil] =
+               Post
+               |> Ash.Query.sort(:title)
+               |> Ash.Query.load(:byline_author_name)
+               |> Ash.read!(authorize?: true)
+               |> Enum.map(& &1.byline_author_name)
+    end
+
+    test "relationships that several of them load through the same embedded attribute are authorized" do
+      posts =
+        Post
+        |> Ash.Query.sort(:title)
+        |> Ash.Query.load([:byline_author_name, :other_byline_author_name])
+        |> Ash.read!(authorize?: true)
+
+      assert [nil, "b", nil] = Enum.map(posts, & &1.byline_author_name)
+      assert [nil, "b", nil] = Enum.map(posts, & &1.other_byline_author_name)
+
+      # what was loaded for them is not left on the value it was loaded through
+      assert [] = dependency_keys(posts)
+    end
+
+    test "relationships they load through an embedded attribute that the query also loads through are authorized" do
+      posts =
+        Post
+        |> Ash.Query.sort(:title)
+        |> Ash.Query.load([:byline_author_name, byline: [:author]])
+        |> Ash.read!(authorize?: true)
+
+      assert [nil, "b", nil] = Enum.map(posts, & &1.byline_author_name)
+      assert [nil, "b", nil] = Enum.map(posts, &(&1.byline.author && &1.byline.author.name))
+    end
+
+    test "relationships that several of them load through the same calculation are authorized" do
+      posts =
+        Post
+        |> Ash.Query.sort(:title)
+        |> Ash.Query.load([
+          :current_byline_author_name,
+          :other_current_byline_author_name,
+          :current_byline
+        ])
+        |> Ash.read!(authorize?: true)
+
+      assert [nil, "b", nil] = Enum.map(posts, & &1.current_byline_author_name)
+      assert [nil, "b", nil] = Enum.map(posts, & &1.other_current_byline_author_name)
+
+      # what was loaded for them is not left on the value it was loaded through
+      assert [] = dependency_keys(posts)
+    end
+  end
+
+  describe "what a read loads for the dependencies of a calculation" do
+    setup :create_posts
+
+    test "is not left on the records it returns" do
+      posts =
+        Post
+        |> Ash.Query.sort(:title)
+        |> Ash.Query.load(:trusted_loaded_author_name)
+        |> Ash.read!(authorize?: true)
+
+      assert ["c", "b", "a"] = Enum.map(posts, & &1.trusted_loaded_author_name)
+      assert [] = dependency_keys(posts)
+    end
+
+    test "is not left on the related records it returns" do
+      authors =
+        Author
+        |> Ash.Query.load(edited_posts: [:trusted_loaded_author_name])
+        |> Ash.read!(authorize?: true)
+
+      assert [%{name: "b", edited_posts: posts}] = authors
+      assert ["a", "b", "c"] = posts |> Enum.map(& &1.trusted_loaded_author_name) |> Enum.sort()
+      assert [] = dependency_keys(authors)
     end
   end
 

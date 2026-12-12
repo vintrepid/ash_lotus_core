@@ -10,7 +10,7 @@ defmodule Ash.MixProject do
   A declarative, extensible framework for building Elixir applications.
   """
 
-  @version "3.40.0"
+  @version "3.41.0"
 
   def project do
     [
@@ -304,6 +304,8 @@ defmodule Ash.MixProject do
           Ash.Range,
           Ash.UUID,
           Ash.UUIDv7,
+          Ash.Encrypted,
+          Ash.HMAC,
           Ash.NotLoaded,
           Ash.ForbiddenField,
           Ash.Changeset.ManagedRelationshipHelpers,
@@ -403,7 +405,7 @@ defmodule Ash.MixProject do
       # DSLs
       {:spark, ">= 2.7.10"},
       # Ash resources are backed by ecto scheams
-      {:ecto, ">= 3.14.3"},
+      {:ecto, "~> 3.15"},
       # Used by the ETS data layer
       {:ets, ">= 0.9.0"},
       # Data & types

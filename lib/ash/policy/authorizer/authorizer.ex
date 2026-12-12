@@ -2007,6 +2007,7 @@ defmodule Ash.Policy.Authorizer do
             domain: authorizer.domain,
             resource: authorizer.resource,
             actor: authorizer.actor,
+            action: authorizer.action,
             subject: authorizer.subject,
             for_fields: authorizer.for_fields
           )
@@ -2131,13 +2132,15 @@ defmodule Ash.Policy.Authorizer do
 
   # A check run with `check/4` reads the records' attributes, so it is given
   # them as a read that selects every attribute would return them, even when
-  # the read selected fewer. An attribute left out would reach it as
-  # `%Ash.NotLoaded{}`, which is truthy. The records the read returns are not
-  # changed: the check's result is kept by primary key.
+  # the read selected fewer. That includes the attributes that are not selected
+  # by default. An attribute left out would reach it as `%Ash.NotLoaded{}`,
+  # which is truthy. The records the read returns are not changed: the check's
+  # result is kept by primary key.
   defp records_for_check(authorizer) do
     missing =
       authorizer.resource
-      |> Ash.Resource.Info.selected_by_default_attribute_names()
+      |> Ash.Resource.Info.attributes()
+      |> Enum.map(& &1.name)
       |> Enum.filter(fn attribute ->
         Enum.any?(authorizer.data, &match?(%Ash.NotLoaded{}, Map.get(&1, attribute)))
       end)
@@ -2158,12 +2161,14 @@ defmodule Ash.Policy.Authorizer do
     end
   end
 
-  defp subject_tenant(%{tenant: tenant}), do: tenant
-  defp subject_tenant(_), do: nil
+  @doc false
+  def subject_tenant(%{tenant: tenant}), do: tenant
+  def subject_tenant(_), do: nil
 
+  @doc false
   # A read "as of" a point in time is given that version's attributes.
-  defp subject_as_of(%Ash.Query{as_of: as_of}) when not is_nil(as_of), do: [as_of: as_of]
-  defp subject_as_of(_), do: []
+  def subject_as_of(%Ash.Query{as_of: as_of}) when not is_nil(as_of), do: [as_of: as_of]
+  def subject_as_of(_), do: []
 
   defp find_fact_to_check(scenarios, authorizer) do
     scenarios
