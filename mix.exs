@@ -405,7 +405,7 @@ defmodule Ash.MixProject do
       # DSLs
       {:spark, ">= 2.7.10"},
       # Ash resources are backed by ecto scheams
-      {:ecto, "~> 3.15"},
+      {:ecto, ">= 3.15.0"},
       # Used by the ETS data layer
       {:ets, ">= 0.9.0"},
       # Data & types
