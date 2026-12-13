@@ -34,6 +34,22 @@ defmodule CompTest do
 
   alias CompTest.Uncomparable
 
+  @tag :tmp_dir
+  test "a rebuild still ships the bundled comparator and its protocol", %{tmp_dir: tmp_dir} do
+    # Keep a previous Ash build on the code path, as it is for a dependency recompile.
+    sources = Enum.map(~w(comp.ex comparable.ex), &Path.join("lib/comparable", &1))
+    old_build = Application.app_dir(:ash, "ebin")
+
+    {log, status} =
+      System.cmd(System.find_executable("elixirc"), ["-pa", old_build, "-o", tmp_dir] ++ sources,
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, log
+    assert File.regular?(Path.join(tmp_dir, "Elixir.Comp.beam"))
+    assert File.regular?(Path.join(tmp_dir, "Elixir.Comparable.beam"))
+  end
+
   describe "dispatch" do
     # Every pair here answers differently under generic term order, which is
     # case-sensitive, orders a struct before a binary, and orders `Decimal` by

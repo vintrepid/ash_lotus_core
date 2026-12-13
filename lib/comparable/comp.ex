@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-if !Code.ensure_loaded?(Comp) do
+# An earlier Ash build can also put Comp on the code path. Only defer to a
+# separately installed :comparable application when deciding who ships it.
+if :code.lib_dir(:comparable) == {:error, :bad_name} or not Code.ensure_loaded?(Comp) do
   defmodule Comp do
     @moduledoc """
     Provides utilities to implement and work with `Comparable` types

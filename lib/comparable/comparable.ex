@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-if !Code.ensure_loaded?(Comparable) do
+# The loaded protocol may be Ash's own previous build during recompilation.
+# Only defer to a separately installed :comparable application.
+if :code.lib_dir(:comparable) == {:error, :bad_name} or not Code.ensure_loaded?(Comparable) do
   defprotocol Comparable do
     @moduledoc """
     Protocol which describes ordering relation for pair of types
