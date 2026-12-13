@@ -36,6 +36,8 @@ defmodule CompTest do
 
   @tag :tmp_dir
   test "a rebuild still ships the bundled comparator and its protocol", %{tmp_dir: tmp_dir} do
+    on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
     # Keep a previous Ash build on the code path, as it is for a dependency recompile.
     sources = Enum.map(~w(comp.ex comparable.ex), &Path.join("lib/comparable", &1))
     old_build = Application.app_dir(:ash, "ebin")
