@@ -41,6 +41,11 @@ defmodule Ash.Type.Duration do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @impl true
   def storage_type(_), do: :duration
 
@@ -163,6 +168,10 @@ defmodule Ash.Type.Duration do
   # non-atomic path so `apply_constraints/2` enforces it.
   @impl true
   def may_support_atomic_update?(constraints), do: is_nil(constraints[:units])
+
+  @impl true
+  def cast_from_untrusted_embedded(value, constraints),
+    do: cast_from_embedded(value, constraints)
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}

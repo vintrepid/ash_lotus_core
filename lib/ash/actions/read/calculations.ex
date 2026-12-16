@@ -113,6 +113,7 @@ defmodule Ash.Actions.Read.Calculations do
              )}
           else
             if is_nil(primary_key) do
+              unstable_refs = Ash.Filter.unstable_storage_refs(expr)
               expr = replace_refs(expr, Keyword.put(opts, :record, record))
 
               evaled =
@@ -162,17 +163,34 @@ defmodule Ash.Actions.Read.Calculations do
                   {:ok, result}
 
                 :unknown ->
+                  # The references were replaced with the values of the record. For
+                  # attributes with unstable storage, these are decrypted values or
+                  # ciphertexts, which must not be sent to the data layer.
                   data_layer_result =
-                    if Ash.DataLayer.data_layer_can?(resource, :calculate) do
-                      Ash.DataLayer.calculate(resource, [expr], %{
-                        calculation_context: calc_context,
-                        primary_key: primary_key
-                      })
-                    else
-                      :cant_calculate
+                    cond do
+                      unstable_refs != [] ->
+                        {:unstable_storage, hd(unstable_refs)}
+
+                      Ash.DataLayer.data_layer_can?(resource, :calculate) ->
+                        Ash.DataLayer.calculate(resource, [expr], %{
+                          calculation_context: calc_context,
+                          primary_key: primary_key
+                        })
+
+                      true ->
+                        :cant_calculate
                     end
 
                   case data_layer_result do
+                    {:unstable_storage, ref} ->
+                      {:error,
+                       Ash.Error.Query.InvalidExpression.exception(
+                         expression: calculation,
+                         message:
+                           "cannot be calculated in Elixir, and the data layer cannot receive " <>
+                             "the value of #{inspect(ref.attribute.name)}, because its storage is unstable"
+                       )}
+
                     {:ok, result} ->
                       {:ok, Enum.at(result, 0)}
 
@@ -1401,12 +1419,28 @@ defmodule Ash.Actions.Read.Calculations do
                   source_context: ash_query.context
                 )
 
-              expression
-              |> Ash.Filter.used_calculations(ash_query.resource, :*)
-              |> Enum.all?(fn %{module: module} ->
-                Ash.Resource.Calculation.has_expression?(module)
-              end)
-              |> then(&{:ok, &1})
+              unstable_refs = Ash.Filter.unstable_storage_refs(expression)
+
+              case Enum.find(unstable_refs, &opaque_storage?/1) do
+                nil ->
+                  in_data_layer? =
+                    expression
+                    |> Ash.Filter.used_calculations(ash_query.resource, :*)
+                    |> Enum.all?(fn %{module: module} ->
+                      Ash.Resource.Calculation.has_expression?(module)
+                    end)
+
+                  {:ok, in_data_layer? && unstable_refs == []}
+
+                ref ->
+                  {:error,
+                   Ash.Error.Query.InvalidExpression.exception(
+                     expression: expression,
+                     message:
+                       "#{ref.attribute.name} cannot be referenced, except in is_nil checks, " <>
+                         "because its values cannot be read"
+                   )}
+              end
 
             {:error, error} ->
               {:error,
@@ -1419,6 +1453,9 @@ defmodule Ash.Actions.Read.Calculations do
       {:ok, false}
     end
   end
+
+  defp opaque_storage?(%{attribute: %{type: type, constraints: constraints}}),
+    do: Ash.Type.storage_stability(type, constraints) == :opaque
 
   defp load_calculation_requirements(
          domain,
@@ -1778,7 +1815,7 @@ defmodule Ash.Actions.Read.Calculations do
 
         # We can't know how a relationship that is already loaded was authorized
         reusable? =
-          !(authorize_relationships? && authorizers_in_load?(relationship.destination, further)) &&
+          !authorize_relationships? &&
             loaded_and_reusable?(initial_data, relationship_path, relationship, reuse_values?)
 
         if reusable? do
@@ -1909,10 +1946,12 @@ defmodule Ash.Actions.Read.Calculations do
          further,
          authorize_relationships?
        ) do
-    # Authorized and unauthorized loads of the same relationship can't share results,
-    # unless nothing they load is authorized in the first place.
-    authorize? =
-      authorize_relationships? && authorizers_in_load?(relationship.destination, further)
+    # Authorized and unauthorized loads of the same relationship can't share results. Whether
+    # authorizing a load changes it can't be told from the query: a relationship's own filter
+    # and sort, the read action it uses, the types of the attributes it selects and what is
+    # loaded on it can all reach a resource with read or field policies. So a calculation with
+    # `authorize? true` always loads its relationships with authorization.
+    authorize? = authorize_relationships?
 
     {type, constraints} =
       case relationship.cardinality do
@@ -1985,16 +2024,6 @@ defmodule Ash.Actions.Read.Calculations do
         |> rename_and_replace_calculation(key, new_calculation)
         |> add_calculation_dependency(dep_source, new_calculation.name)
     end
-  end
-
-  defp authorizers_in_load?(resource, query) do
-    Ash.Resource.Info.authorizers(resource) != [] ||
-      Enum.any?(query.load, fn {name, further} ->
-        case Ash.Resource.Info.relationship(resource, name) do
-          nil -> false
-          relationship -> authorizers_in_load?(relationship.destination, further)
-        end
-      end)
   end
 
   defp rename_and_replace_calculation(query, current_key, new_calc) do

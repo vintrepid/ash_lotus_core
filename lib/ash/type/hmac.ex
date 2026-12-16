@@ -45,8 +45,6 @@ defmodule Ash.Type.HMAC do
     attribute :ssn, :encrypted do
       constraints keys: {MyApp.Keys, :encryption_keys, []}
       sensitive? true
-      filterable? false
-      sortable? false
     end
 
     attribute :ssn_lookup, :hmac do
@@ -127,6 +125,11 @@ defmodule Ash.Type.HMAC do
   @impl Ash.Type
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl Ash.Type
+  def constraints_schema, do: @constraints_schema
+
   @impl Ash.Type
   def init(constraints), do: Ash.Type.Encrypted.init_inner_type(constraints)
 
@@ -169,6 +172,10 @@ defmodule Ash.Type.HMAC do
     {type, inner_constraints} = Ash.Type.Encrypted.inner_type(constraints)
     Ash.Type.apply_constraints(type, value, inner_constraints)
   end
+
+  @impl Ash.Type
+  def cast_from_untrusted_embedded(value, constraints),
+    do: cast_from_embedded(value, constraints)
 
   @impl Ash.Type
   def cast_stored(nil, _), do: {:ok, nil}

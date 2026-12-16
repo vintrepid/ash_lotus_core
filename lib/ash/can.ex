@@ -543,6 +543,7 @@ defmodule Ash.Can do
         action_input
         |> Ash.ActionInput.set_tenant(opts[:tenant] || action_input.tenant)
         |> Ash.ActionInput.set_as_of(opts[:as_of] || action_input.as_of)
+        |> Ash.ActionInput.set_context(opts[:context])
         |> Ash.ActionInput.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -551,6 +552,7 @@ defmodule Ash.Can do
         query
         |> Ash.Query.set_tenant(opts[:tenant] || query.tenant)
         |> Ash.Query.as_of(opts[:as_of] || query.as_of)
+        |> Ash.Query.set_context(opts[:context])
         |> Ash.Query.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -559,6 +561,7 @@ defmodule Ash.Can do
         changeset
         |> Ash.Changeset.set_tenant(opts[:tenant] || changeset.tenant)
         |> Ash.Changeset.as_of(opts[:as_of] || changeset.as_of)
+        |> Ash.Changeset.set_context(opts[:context])
         |> Ash.Changeset.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -847,7 +850,7 @@ defmodule Ash.Can do
 
     cond do
       create_pending && subject.action_type == :create ->
-        subject = install_create_authorize_results(subject, create_pending)
+        subject = install_create_authorize_results(subject, actor, opts, create_pending)
 
         case alter_source({:ok, true}, domain, actor, subject, opts) do
           {:ok, true, new_subject} -> {:ok, true, new_subject}
@@ -1346,7 +1349,7 @@ defmodule Ash.Can do
         parent_stack: Ash.Actions.Read.parent_stack_from_context(subject.context),
         source_context: subject.context
       )
-      |> Ash.Query.data_layer_query()
+      |> Ash.Query.data_layer_query(run_authorize_results?: true)
       |> case do
         {:ok, data_layer_query} ->
           data_layer_query
@@ -1570,7 +1573,7 @@ defmodule Ash.Can do
               parent_stack: Ash.Actions.Read.parent_stack_from_context(subject.context),
               source_context: subject.context
             )
-            |> Ash.Query.data_layer_query()
+            |> Ash.Query.data_layer_query(run_authorize_results?: true)
             |> case do
               {:ok, data_layer_query} ->
                 data_layer_query
@@ -1633,7 +1636,7 @@ defmodule Ash.Can do
     end
   end
 
-  defp install_create_authorize_results(changeset, pending) do
+  defp install_create_authorize_results(changeset, actor, opts, pending) do
     cond do
       !Ash.DataLayer.data_layer_can?(changeset.resource, :transact) ->
         raise Ash.Error.Forbidden.CannotFilterCreates,
@@ -1668,7 +1671,7 @@ defmodule Ash.Can do
         # when the hook fires, the post-insert authorization can't roll back
         # the row — fail loudly rather than silently authorize.
         if Ash.DataLayer.in_transaction?(cs.resource) do
-          evaluate_create_pending(entry, cs, record)
+          evaluate_create_pending(entry, cs, record, actor, opts)
         else
           raise Ash.Error.Forbidden.CannotFilterCreates,
             filter: nil,
@@ -1682,13 +1685,15 @@ defmodule Ash.Can do
   defp evaluate_create_pending(
          {authorizer, authorizer_state, context, {kind, filter}},
          changeset,
-         record
+         record,
+         actor,
+         opts
        ) do
     case kind do
       :filter ->
         # All scenarios were filterable — the combined filter is both
         # necessary and sufficient. One SELECT covers every filter check.
-        case filter_matches?(changeset, record, filter) do
+        case filter_matches?(changeset, record, filter, actor, opts) do
           {:ok, true} -> {:ok, [record]}
           {:ok, false} -> forbidden(authorizer, authorizer_state)
           {:error, error} -> {:error, error}
@@ -1698,7 +1703,7 @@ defmodule Ash.Can do
         # The filter is globally required but not sufficient on its own.
         # One SELECT short-circuits the forbidden case; if the row matches,
         # fall through to check/3 to evaluate the remaining scenarios.
-        case filter_matches?(changeset, record, filter) do
+        case filter_matches?(changeset, record, filter, actor, opts) do
           {:ok, false} ->
             forbidden(authorizer, authorizer_state)
 
@@ -1717,31 +1722,24 @@ defmodule Ash.Can do
     end
   end
 
-  defp filter_matches?(_changeset, _record, nil), do: {:ok, true}
-  defp filter_matches?(_changeset, _record, true), do: {:ok, true}
+  defp filter_matches?(_changeset, _record, nil, _actor, _opts), do: {:ok, true}
+  defp filter_matches?(_changeset, _record, true, _actor, _opts), do: {:ok, true}
 
-  defp filter_matches?(changeset, record, filter) do
-    resource = changeset.resource
-    pkey = Ash.Resource.Info.primary_key(resource)
-    pkey_filter = record |> Map.take(pkey) |> Map.to_list()
+  # The filter is decided on the inserted record as the create action would decide it. See
+  # `Ash.Policy.Authorizer.records_matching/4`.
+  defp filter_matches?(changeset, record, filter, actor, opts) do
+    source = %{
+      resource: changeset.resource,
+      domain: changeset.domain,
+      actor: actor,
+      subject: changeset,
+      action: changeset.action
+    }
 
-    resource
-    |> Ash.Query.do_filter(pkey_filter)
-    |> Ash.Query.filter(^filter)
-    |> Ash.Query.set_tenant(changeset.tenant)
-    |> Ash.Query.set_context(%{private: %{internal?: true}})
-    |> Ash.Query.data_layer_query()
-    |> case do
-      {:ok, data_layer_query} ->
-        case Ash.DataLayer.run_query(data_layer_query, resource) do
-          {:ok, [_ | _]} -> {:ok, true}
-          {:ok, []} -> {:ok, false}
-          {:error, :no_rollback, error} -> {:error, error}
-          {:error, error} -> {:error, error}
-        end
-
-      {:error, error} ->
-        {:error, error}
+    case Ash.Policy.Authorizer.records_matching([record], filter, source, opts[:tracer]) do
+      {:ok, [_ | _]} -> {:ok, true}
+      {:ok, []} -> {:ok, false}
+      {:error, error} -> {:error, error}
     end
   end
 

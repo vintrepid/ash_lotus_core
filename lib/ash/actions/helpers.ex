@@ -273,7 +273,8 @@ defmodule Ash.Actions.Helpers do
       opts
       |> set_when_ok(:actor, actor, fn l, _r -> l end)
       |> set_when_ok(:tenant, tenant, fn l, _r -> l end)
-      |> set_when_ok(:authorize?, authorize?, fn l, _r -> l end)
+      # `authorize?: nil` is the same as not giving the option
+      |> set_when_ok(:authorize?, authorize?, fn l, r -> if is_nil(l), do: r, else: l end)
       |> set_when_ok(
         :context,
         context,
@@ -330,7 +331,7 @@ defmodule Ash.Actions.Helpers do
           }
         }
         when not is_nil(authorize?) ->
-          Keyword.put_new(opts, :authorize?, authorize?)
+          put_new_authorize?(opts, authorize?)
 
         _ ->
           opts
@@ -443,6 +444,38 @@ defmodule Ash.Actions.Helpers do
     |> add_tracer()
   end
 
+  @doc false
+  # The options of a bulk action that is given a query already built for its read action: the
+  # actor and `authorize?` are the ones the caller gave, and otherwise the ones the query was
+  # built with. The read and the writes of the action are then authorized as one actor, or
+  # not at all for a query that was built with `authorize?: false`.
+  #
+  # A caller that gives an actor does not take `authorize?: false` from the query, so that a
+  # call with an actor is never left without authorization by the query it is given. `false`
+  # is also what a domain that authorizes when requested records on every query that is built
+  # without an actor.
+  def set_opts_for_built_query(opts, domain, query) do
+    private = query.context[:private] || %{}
+    actor_given? = Keyword.has_key?(opts, :actor)
+
+    opts =
+      if Map.has_key?(private, :actor) do
+        Keyword.put_new(opts, :actor, private.actor)
+      else
+        opts
+      end
+
+    opts =
+      if is_nil(opts[:authorize?]) &&
+           (private[:authorize?] == true || (private[:authorize?] == false && !actor_given?)) do
+        Keyword.put(opts, :authorize?, private.authorize?)
+      else
+        opts
+      end
+
+    set_opts(opts, domain, query)
+  end
+
   def add_context(query_or_changeset, opts) do
     private_context = Map.new(Keyword.take(opts, [:actor, :authorize?, :tracer]))
 
@@ -524,6 +557,15 @@ defmodule Ash.Actions.Helpers do
   defp skip_requiring_actor?(%{context: %{private: %{require_actor?: false}}}), do: true
   defp skip_requiring_actor?(_), do: false
 
+  # `authorize?: nil` is the same as not giving the option
+  defp put_new_authorize?(opts, authorize?) do
+    if is_nil(opts[:authorize?]) do
+      Keyword.put(opts, :authorize?, authorize?)
+    else
+      opts
+    end
+  end
+
   defp add_authorize?(opts, query_or_changeset, domain) do
     if !domain do
       raise Ash.Error.Framework.AssumptionFailed,
@@ -543,11 +585,11 @@ defmodule Ash.Actions.Helpers do
         end
 
       :by_default ->
-        Keyword.put_new(opts, :authorize?, true)
+        put_new_authorize?(opts, true)
 
       :when_requested ->
         if Keyword.has_key?(opts, :actor) do
-          Keyword.put_new(opts, :authorize?, true)
+          put_new_authorize?(opts, true)
         else
           Keyword.put(opts, :authorize?, opts[:authorize?] || Keyword.has_key?(opts, :actor))
         end
@@ -1313,14 +1355,15 @@ defmodule Ash.Actions.Helpers do
   Validates that a changeset has a tenant when required by the resource.
 
   Returns `:ok` if tenant is present or not required, otherwise returns
-  an error tuple with a descriptive message.
+  `{:error, %Ash.Error.Invalid.TenantRequired{}}`.
   """
-  @spec validate_changeset_multitenancy(Ash.Changeset.t()) :: :ok | {:error, String.t()}
+  @spec validate_changeset_multitenancy(Ash.Changeset.t()) ::
+          :ok | {:error, Exception.t()}
   def validate_changeset_multitenancy(changeset) do
     if Ash.Resource.Info.multitenancy_strategy(changeset.resource) &&
          not Ash.Resource.Info.multitenancy_global?(changeset.resource) &&
          is_nil(changeset.tenant) do
-      {:error, "#{inspect(changeset.resource)} changesets require a tenant to be specified"}
+      {:error, Ash.Error.Invalid.TenantRequired.exception(resource: changeset.resource)}
     else
       :ok
     end

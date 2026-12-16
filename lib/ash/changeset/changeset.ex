@@ -780,6 +780,15 @@ defmodule Ash.Changeset do
     select(changeset, select, replace?: true)
   end
 
+  @doc """
+  Returns whether the changeset selects or loads a field for the returned record.
+
+  With no explicit selection, resource attributes are selected. With an explicit
+  selection, the primary key remains selected. A field being loaded also counts
+  as selected.
+
+  See `select/3` to control the selected fields and `load/3` to request loads.
+  """
   def selecting?(changeset, field) do
     case changeset.select do
       nil ->
@@ -1075,9 +1084,13 @@ defmodule Ash.Changeset do
         ref_can_be_nil = Ash.Resource.Info.attribute(changeset.resource, key).allow_nil?
 
         is_distinct_from = Ash.Expr.expr(is_distinct_from(^atomic, ^ref(key)))
+        attribute = Ash.Resource.Info.attribute(changeset.resource, key)
 
         checker =
           cond do
+            Ash.Type.storage_stability(attribute.type, attribute.constraints) != :stable ->
+              true
+
             !atomic_can_be_nil and !ref_can_be_nil ->
               Ash.Expr.expr(^atomic != ^ref(key))
 
@@ -1115,6 +1128,106 @@ defmodule Ash.Changeset do
       )
     end)
   end
+
+  defp unstable_atomic_changes(changeset, atomic_changes, create_atomics) do
+    Enum.concat(List.wrap(Enum.to_list(atomic_changes || [])), Enum.to_list(create_atomics || []))
+    |> Enum.find_value(:ok, fn {key, value} ->
+      value =
+        case value do
+          {:atomic, value} -> value
+          value -> value
+        end
+
+      case unstable_atomic_reason(changeset, key, value) do
+        nil -> nil
+        reason -> {:not_atomic, reason}
+      end
+    end)
+  end
+
+  # The data layer cannot compute values with unstable storage, for example
+  # because it cannot encrypt them, and cannot evaluate expressions on them.
+  defp unstable_atomic_reason(changeset, key, value) do
+    if Ash.Expr.expr?(value) do
+      attribute = Ash.Resource.Info.attribute(changeset.resource, key)
+
+      if attribute &&
+           Ash.Type.storage_stability(attribute.type, attribute.constraints) != :stable do
+        "the data layer cannot compute values for #{inspect(key)}, " <>
+          "because its storage is unstable"
+      else
+        unstable_storage_reason(changeset, value)
+      end
+    end
+  end
+
+  defp unstable_storage_reason(changeset, expr) do
+    expr = rewrite_atomics(changeset, expr)
+
+    case Ash.Filter.unstable_storage_refs(expr, changeset.resource) do
+      [] ->
+        nil
+
+      [ref | _] ->
+        "the data layer cannot evaluate #{inspect(ref.attribute.name)}, " <>
+          "because its storage is unstable"
+    end
+  end
+
+  # Evaluates the expression on the loaded record instead, which is only
+  # possible for updates of records that are already loaded.
+  defp update_without_data_layer(changeset, key, value, reason, opts) do
+    if Keyword.get(opts, :return_not_atomic?, false) do
+      {:not_atomic, reason}
+    else
+      case eval_on_data(changeset, value) do
+        {:ok, value} ->
+          do_atomic_update(changeset, key, value, opts)
+
+        :unknown ->
+          add_error(
+            changeset,
+            Ash.Error.Unknown.UnknownError.exception(
+              error: "Cannot atomically update #{inspect(changeset.resource)}.#{key}: #{reason}"
+            )
+          )
+      end
+    end
+  end
+
+  defp eval_on_data(
+         %{action_type: :update, data: %{__meta__: %{state: :loaded}}} = changeset,
+         value
+       ) do
+    refs_loaded? =
+      value
+      |> Ash.Filter.list_refs()
+      |> Enum.all?(fn
+        %{relationship_path: [], attribute: attribute} ->
+          not match?(
+            %Ash.NotLoaded{},
+            Map.get(changeset.data, Ash.Query.Ref.name(%Ash.Query.Ref{attribute: attribute}))
+          )
+
+        _ ->
+          false
+      end)
+
+    if refs_loaded? do
+      case Ash.Expr.eval(value,
+             record: changeset.data,
+             resource: changeset.resource,
+             unknown_on_unknown_refs?: true
+           ) do
+        {:ok, value} -> {:ok, value}
+        _ -> :unknown
+      end
+    else
+      :unknown
+    end
+  end
+
+  defp eval_on_data(_changeset, _value), do: :unknown
 
   defp strip_errors(atomic) do
     Ash.Filter.map(atomic, fn
@@ -1315,19 +1428,12 @@ defmodule Ash.Changeset do
                )
              ) do
           [{:atomic, _, _, _} | _] = atomics ->
-            Enum.reduce(atomics, changeset, fn
-              {:atomic, _fields, condition_expr, error_expr}, changeset ->
-                condition_expr =
-                  if where_condition do
-                    expr(^where_condition and ^condition_expr)
-                  else
-                    condition_expr
-                  end
-
-                condition_expr = rewrite_atomics(changeset, condition_expr)
-
-                validate_atomically(changeset, condition_expr, error_expr)
-            end)
+            case Enum.find_value(atomics, fn {:atomic, _fields, condition_expr, _error_expr} ->
+                   unstable_storage_reason(changeset, condition_expr)
+                 end) do
+              nil -> validate_all_atomically(changeset, atomics, where_condition)
+              reason -> {:not_atomic, reason}
+            end
 
           [:ok] ->
             changeset
@@ -1342,6 +1448,22 @@ defmodule Ash.Changeset do
       other ->
         other
     end
+  end
+
+  defp validate_all_atomically(changeset, atomics, where_condition) do
+    Enum.reduce(atomics, changeset, fn
+      {:atomic, _fields, condition_expr, error_expr}, changeset ->
+        condition_expr =
+          if where_condition do
+            expr(^where_condition and ^condition_expr)
+          else
+            condition_expr
+          end
+
+        condition_expr = rewrite_atomics(changeset, condition_expr)
+
+        validate_atomically(changeset, condition_expr, error_expr)
+    end)
   end
 
   defp rewrite_atomics(changeset, expr) do
@@ -1384,7 +1506,9 @@ defmodule Ash.Changeset do
                 struct(Ash.Resource.Change.Context, context)
               ),
               changeset
-            ), condition} do
+            ), condition},
+         {:ok, _} <-
+           {unstable_atomic_changes(changeset, atomic_changes, create_atomics), condition} do
       case condition do
         true ->
           new_changeset = apply_atomic_update(new_changeset, atomic_changes)
@@ -1837,19 +1961,26 @@ defmodule Ash.Changeset do
         {:not_atomic, reason}
 
       {:atomic, expr} ->
-        case Ash.Expr.eval(expr,
-               resource: changeset.resource,
-               unknown_on_unknown_refs?: true
-             ) do
-          {:ok, value} ->
-            {:atomic, value}
-
-          :unknown ->
-            {:atomic, expr}
-
-          {:error, _} ->
-            {:atomic, false}
+        case unstable_storage_reason(changeset, expr) do
+          nil -> eval_atomic_condition(changeset, expr)
+          reason -> {:not_atomic, reason}
         end
+    end
+  end
+
+  defp eval_atomic_condition(changeset, expr) do
+    case Ash.Expr.eval(expr,
+           resource: changeset.resource,
+           unknown_on_unknown_refs?: true
+         ) do
+      {:ok, value} ->
+        {:atomic, value}
+
+      :unknown ->
+        {:atomic, expr}
+
+      {:error, _} ->
+        {:atomic, false}
     end
   end
 
@@ -2563,12 +2694,18 @@ defmodule Ash.Changeset do
   @spec atomic_update(t(), atom(), {:atomic, Ash.Expr.t()} | Ash.Expr.t()) :: t()
   def atomic_update(changeset, key, value, opts \\ [])
 
-  def atomic_update(changeset, key, {:atomic, value}, _opts) do
-    %{
-      changeset
-      | atomics: Keyword.put(changeset.atomics, key, value),
-        no_atomic_constraints: [key | changeset.no_atomic_constraints]
-    }
+  def atomic_update(changeset, key, {:atomic, value}, opts) do
+    case unstable_atomic_reason(changeset, key, value) do
+      nil ->
+        %{
+          changeset
+          | atomics: Keyword.put(changeset.atomics, key, value),
+            no_atomic_constraints: [key | changeset.no_atomic_constraints]
+        }
+
+      reason ->
+        update_without_data_layer(changeset, key, value, reason, opts)
+    end
   end
 
   def atomic_update(changeset, key, value, opts) do
@@ -2593,6 +2730,13 @@ defmodule Ash.Changeset do
           other
       end)
 
+    case unstable_atomic_reason(changeset, key, value) do
+      nil -> do_cast_atomic_update(changeset, attribute, key, value, opts)
+      reason -> update_without_data_layer(changeset, key, value, reason, opts)
+    end
+  end
+
+  defp do_cast_atomic_update(changeset, attribute, key, value, opts) do
     case Ash.Type.cast_atomic(attribute.type, value, attribute.constraints) do
       {:atomic, value} ->
         value =
@@ -2676,7 +2820,28 @@ defmodule Ash.Changeset do
     end)
   end
 
-  @spec atomic_set(t(), atom(), {:atomic, Ash.Expr.t()} | Ash.Expr.t()) :: t()
+  @doc """
+  Sets an attribute with an expression evaluated during a create action.
+
+  On an update changeset this delegates to `atomic_update/4`. Create expressions
+  can refer to values being written with `Ash.Expr.atomic_ref/1`. They cannot
+  reference related records. For example, in a resource change that imports
+  `Ash.Expr`:
+
+      Ash.Changeset.atomic_set(changeset, :created_at, expr(now()))
+
+  ## Options
+
+  - `:fallback_to_no_cast?` uses the expression as given if the type cannot
+    cast it atomically.
+  - `:return_not_atomic?` returns `{:not_atomic, reason}` when an atomic cast
+    is unsupported and fallback is disabled. By default, Ash adds an error to
+    the changeset.
+
+  Both options default to `false`. See `atomic_set/2` for applying multiple sets.
+  """
+  @spec atomic_set(t(), atom(), {:atomic, Ash.Expr.t()} | Ash.Expr.t(), Keyword.t()) ::
+          t() | {:not_atomic, String.t()}
   def atomic_set(changeset, key, value, opts \\ [])
 
   def atomic_set(%{action_type: :update} = changeset, key, value, opts) do
@@ -3564,7 +3729,7 @@ defmodule Ash.Changeset do
          is_nil(changeset.tenant) do
       add_error(
         changeset,
-        "#{inspect(changeset.resource)} changesets require a tenant to be specified"
+        Ash.Error.Invalid.TenantRequired.exception(resource: changeset.resource)
       )
     else
       changeset
@@ -5657,6 +5822,22 @@ defmodule Ash.Changeset do
     set_context(changeset, %{key => value})
   end
 
+  @doc """
+  Sets the tenant for a create, update or destroy changeset.
+
+  Pass a tenant identifier or a value that implements `Ash.ToTenant`. The
+  conversion uses the changeset's resource. When building a changeset for an
+  action, you can also pass `:tenant` in the builder's options so it is
+  available to changes and validations as they run.
+
+  ## Examples
+
+      changeset = Ash.Changeset.set_tenant(changeset, "org_42")
+      Ash.update(changeset)
+
+  See [Multitenancy](/documentation/topics/advanced/multitenancy.md) for resource
+  configuration and tenant examples.
+  """
   @spec set_tenant(t(), Ash.ToTenant.t()) :: t()
   def set_tenant(changeset, tenant) do
     %{changeset | tenant: tenant, to_tenant: Ash.ToTenant.to_tenant(tenant, changeset.resource)}
@@ -5697,6 +5878,16 @@ defmodule Ash.Changeset do
     end
   end
 
+  @doc """
+  Sets the changeset's action timeout in milliseconds.
+
+  If `timeout` is `nil`, the changeset uses the supplied fallback. When both
+  values are `nil`, any existing changeset timeout is cleared. The write runs
+  without an Ash timeout unless a timeout is supplied when calling the action.
+
+  See [Timeouts](/documentation/topics/advanced/timeouts.md) for configuration
+  and supported data layers.
+  """
   @spec timeout(t(), nil | pos_integer, nil | pos_integer) :: t()
   def timeout(changeset, timeout, default \\ nil) do
     %{changeset | timeout: timeout || default}

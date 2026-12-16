@@ -46,6 +46,13 @@ defmodule Ash.Resource.Attribute do
     end
   end
 
+  @typedoc """
+  A resource attribute definition. The `:type` and `:constraints` describe
+  its values. Flags such as `:public?` and `:writable?` describe how it can
+  be exposed and changed. Inspect one with `Ash.Resource.Info.attribute/2`.
+
+  See [Attributes](/documentation/topics/resources/attributes.md).
+  """
   @type t :: %__MODULE__{
           name: atom(),
           constraints: Keyword.t(),
@@ -228,7 +235,23 @@ defmodule Ash.Resource.Attribute do
                               |> Ash.OptionsHelpers.hide_all_except([:name])
 
   def transform(attribute) do
-    Ash.Type.set_type_transformation(%{attribute | source: attribute.source || attribute.name})
+    with {:ok, attribute} <-
+           Ash.Type.set_type_transformation(%{
+             attribute
+             | source: attribute.source || attribute.name
+           }) do
+      {:ok, disable_sorting_if_unstable(attribute)}
+    end
+  end
+
+  defp disable_sorting_if_unstable(%{type: :auto} = attribute), do: attribute
+
+  defp disable_sorting_if_unstable(%{type: type, constraints: constraints} = attribute) do
+    if Ash.Type.storage_stability(type, constraints) == :stable do
+      attribute
+    else
+      %{attribute | sortable?: false}
+    end
   end
 
   @doc false

@@ -264,6 +264,8 @@ defmodule Ash.Type do
 
   @typedoc "A keyword list of constraints for a type"
   @type constraints :: Keyword.t()
+  @typedoc "How stable the stored form of a value is. See `c:storage_stability/1`."
+  @type storage_stability :: :stable | :runtime | :opaque
   @typedoc "A valid Ash.Type"
   @type t :: module() | {:array, atom}
   @typedoc "An error value that can be returned from various callbacks"
@@ -491,6 +493,23 @@ defmodule Ash.Type do
   """
   @callback cast_from_embedded_array(list(term), constraints) :: {:ok, term} | error()
 
+  @doc """
+  Cast a value from the format of `c:dump_to_embedded/2`, when the value can come from an
+  untrusted source.
+
+  The value can be any data that JSON decodes to: `nil`, booleans, numbers, strings, lists
+  and maps with string keys. It does not have to be a value that `c:dump_to_embedded/2`
+  returned. Return `{:ok, value}` only if the input is the embedded format of a valid value
+  of the type. Return an error for all other input.
+
+  Only build values of the type from the input. For example, do not create atoms or decode
+  Erlang terms. Do not implement this callback if the type can't do this for all input.
+
+  `Ash.Type.NewType` calls this callback of the subtype, if the subtype implements it. New
+  types with `lazy_init?: true` must implement it themselves.
+  """
+  @callback cast_from_untrusted_embedded(term, constraints) :: {:ok, term} | error()
+
   @doc "React to a changing value. This could be used, for example, to have a type like `:strictly_increasing_integer`."
   @callback handle_change(old_term :: term, new_term :: term, constraints) ::
               {:ok, term} | error()
@@ -529,6 +548,18 @@ defmodule Ash.Type do
 
   @doc "Returns a `Spark.Options` spec for the constraints supported by the type."
   @callback constraints() :: constraints()
+
+  @doc """
+  Returns `c:constraints/0` as a schema built by `Spark.Options.new!/1`. Defined automatically.
+
+  A type whose constraints never change can build its schema once, in a module attribute:
+
+      @constraints_schema Spark.Options.new!(@constraints)
+
+      @impl true
+      def constraints_schema, do: @constraints_schema
+  """
+  @callback constraints_schema() :: Spark.Options.t()
 
   @doc "Returns a `Spark.Options` spec for the additional constraints supported when used in a list."
   @callback array_constraints() :: constraints()
@@ -661,6 +692,23 @@ defmodule Ash.Type do
   """
   @callback simple_equality_comparable?() :: boolean
 
+  @doc """
+  How stable the stored form of a value is.
+
+  * `:stable` - The data layer stores the same value the same way each time.
+    This is the default.
+  * `:runtime` - The stored form of a value changes each time it is written,
+    for example because it is encrypted. The data layer cannot evaluate
+    expressions on it, except `is_nil`. Ash evaluates other expressions in
+    Elixir, on the loaded values.
+  * `:opaque` - Like `:runtime`, but the loaded values cannot be evaluated
+    either, for example because they are not decrypted. Expressions can use
+    the value only in `is_nil`.
+
+  For types that are not `:stable`, Ash sets `sortable?` to `false`.
+  """
+  @callback storage_stability(constraints) :: storage_stability()
+
   @doc "Whether or not the type is an embedded resource. This is defined by embedded resources, you should not define this."
   @callback embedded?() :: boolean
 
@@ -762,6 +810,7 @@ defmodule Ash.Type do
               {:ok, list(term) | term} | {:error, term}
 
   @optional_callbacks [
+    storage_stability: 1,
     init: 1,
     referenced_types: 1,
     storage_type: 0,
@@ -777,6 +826,7 @@ defmodule Ash.Type do
     dump_to_embedded_array: 2,
     cast_from_embedded: 2,
     cast_from_embedded_array: 2,
+    cast_from_untrusted_embedded: 2,
     include_source: 2,
     load: 4,
     splice_nil_values: 2,
@@ -1070,7 +1120,7 @@ defmodule Ash.Type do
   def ash_type?({:array, value}), do: ash_type?(value)
 
   def ash_type?(module) when is_atom(module) do
-    ash_type_module?(module)
+    elixir_module?(module) and ash_type_module?(module)
   end
 
   def ash_type?(_), do: false
@@ -1090,7 +1140,7 @@ defmodule Ash.Type do
   end
 
   def cast_input(type, term, nil) do
-    with {:ok, constraints} <- Spark.Options.validate([], Ash.Type.constraints(type)),
+    with {:ok, constraints} <- Spark.Options.validate([], Ash.Type.constraints_schema(type)),
          {:ok, constraints} <- Ash.Type.init(type, constraints) do
       cast_input(type, term, constraints)
     end
@@ -1188,7 +1238,7 @@ defmodule Ash.Type do
   def coerce(type, term, constraints \\ nil)
 
   def coerce(type, term, nil) do
-    with {:ok, constraints} <- Spark.Options.validate([], Ash.Type.constraints(type)),
+    with {:ok, constraints} <- Spark.Options.validate([], Ash.Type.constraints_schema(type)),
          {:ok, constraints} <- Ash.Type.init(type, constraints) do
       coerce(type, term, constraints)
     end
@@ -1484,6 +1534,13 @@ defmodule Ash.Type do
     type.constraints()
   end
 
+  @array_constraints_schema Spark.Options.new!(@array_constraints)
+
+  @doc "Returns the constraint schema for a type, built by `Spark.Options.new!/1`"
+  @spec constraints_schema(t()) :: Spark.Options.t()
+  def constraints_schema({:array, _type}), do: @array_constraints_schema
+  def constraints_schema(type), do: get_type(type).constraints_schema()
+
   @doc """
   The type that the given type acts as in expressions, if any.
 
@@ -1715,6 +1772,42 @@ defmodule Ash.Type do
     type = get_type(type)
 
     type.cast_from_embedded(term, constraints)
+  end
+
+  @doc """
+  Casts a value from the format of `dump_to_embedded/3`, when the value can come from an
+  untrusted source.
+
+  Returns `:error` if the type doesn't implement `c:cast_from_untrusted_embedded/2`.
+  See `c:cast_from_untrusted_embedded/2`.
+  """
+  @spec cast_from_untrusted_embedded(t(), term, constraints) ::
+          {:ok, term} | {:error, keyword()} | :error
+  def cast_from_untrusted_embedded(_type, nil, _constraints), do: {:ok, nil}
+
+  def cast_from_untrusted_embedded({:array, type}, term, constraints) when is_list(term) do
+    map_while_ok(term, &cast_from_untrusted_embedded(type, &1, item_constraints(constraints)))
+  end
+
+  def cast_from_untrusted_embedded({:array, _type}, _term, _constraints), do: :error
+
+  def cast_from_untrusted_embedded(type, term, constraints) do
+    if casts_from_untrusted_embedded?(type) do
+      get_type(type).cast_from_untrusted_embedded(term, constraints)
+    else
+      :error
+    end
+  end
+
+  @doc """
+  Returns `true` if the type implements `c:cast_from_untrusted_embedded/2`.
+  """
+  @spec casts_from_untrusted_embedded?(t()) :: boolean()
+  def casts_from_untrusted_embedded?({:array, type}), do: casts_from_untrusted_embedded?(type)
+
+  def casts_from_untrusted_embedded?(type) do
+    type = get_type(type)
+    Code.ensure_loaded?(type) and function_exported?(type, :cast_from_untrusted_embedded, 2)
   end
 
   @doc """
@@ -2054,6 +2147,43 @@ defmodule Ash.Type do
   end
 
   @doc """
+  Returns how stable the stored form of a value of a type is.
+
+  See `c:storage_stability/1`.
+  """
+  @spec storage_stability(t(), constraints()) :: storage_stability()
+  def storage_stability({:array, type}, constraints),
+    do: storage_stability(type, item_constraints(constraints))
+
+  def storage_stability(type, constraints) do
+    type = get_type(type)
+
+    if match?({:module, _}, Code.ensure_compiled(type)) and
+         function_exported?(type, :storage_stability, 1) do
+      type.storage_stability(constraints)
+    else
+      :stable
+    end
+  end
+
+  @doc """
+  Returns the least stable of the given storage stabilities.
+
+  Types that contain other values, such as maps and unions, are as stable as
+  their least stable value. See `c:storage_stability/1`.
+  """
+  @spec least_stable_storage(Enumerable.t(storage_stability())) :: storage_stability()
+  def least_stable_storage(stabilities) do
+    Enum.reduce(stabilities, :stable, fn
+      :opaque, _ -> :opaque
+      _, :opaque -> :opaque
+      :runtime, _ -> :runtime
+      _, :runtime -> :runtime
+      :stable, :stable -> :stable
+    end)
+  end
+
+  @doc """
   Whether or not the type can be converted to a term that supports `==`
   comparison (and Map key use) via `to_simple_equality_comparable/3`.
 
@@ -2206,6 +2336,9 @@ defmodule Ash.Type do
 
       @impl true
       def constraints, do: []
+
+      @impl true
+      def constraints_schema, do: Spark.Options.new!(constraints())
 
       @impl true
       def describe([]), do: String.trim_leading(inspect(__MODULE__), "Ash.Type.")
@@ -2511,6 +2644,7 @@ defmodule Ash.Type do
       def may_support_atomic_update?(_), do: true
 
       defoverridable constraints: 0,
+                     constraints_schema: 0,
                      init: 1,
                      include_source: 2,
                      describe: 1,
@@ -2543,6 +2677,9 @@ defmodule Ash.Type do
                      with_type_parameter: 2
     end
   end
+
+  @doc false
+  def elixir_module?(module), do: match?("Elixir." <> _, Atom.to_string(module))
 
   defp ash_type_module?(module) do
     module.ash_type?()
@@ -2875,9 +3012,7 @@ defmodule Ash.Type do
         end
 
       type ->
-        schema = constraints(type)
-
-        case Spark.Options.validate(constraints, schema) do
+        case Spark.Options.validate(constraints, constraints_schema(type)) do
           {:ok, constraints} ->
             validate_none_reserved(constraints, type)
 

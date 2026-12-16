@@ -110,6 +110,11 @@ defmodule Ash.Type.Integer do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @doc false
   def integer(value) when is_integer(value), do: {:ok, value}
   def integer(_), do: {:error, "must be an integer"}
@@ -147,6 +152,10 @@ defmodule Ash.Type.Integer do
   def cast_input(value, _) do
     Ecto.Type.cast(:integer, value)
   end
+
+  @impl true
+  def cast_from_untrusted_embedded(value, constraints),
+    do: cast_from_embedded(value, constraints)
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}

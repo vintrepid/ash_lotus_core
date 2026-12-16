@@ -83,6 +83,11 @@ defmodule Ash.Type.CiString do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @impl true
   def generator(constraints) do
     constraints
@@ -261,6 +266,10 @@ defmodule Ash.Type.CiString do
       :error -> :error
     end
   end
+
+  @impl true
+  def cast_from_untrusted_embedded(value, constraints),
+    do: cast_stored(value, constraints)
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}

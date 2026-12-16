@@ -36,6 +36,11 @@ defmodule Ash.Type.Atom do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @impl true
   def matches_type?(v, _) do
     is_atom(v)
@@ -99,6 +104,10 @@ defmodule Ash.Type.Atom do
   def cast_input(value, constraints) when is_binary(value), do: cast_value(value, constraints)
 
   def cast_input(_value, _), do: :error
+
+  @impl true
+  def cast_from_untrusted_embedded(value, constraints),
+    do: coerce(value, constraints)
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}

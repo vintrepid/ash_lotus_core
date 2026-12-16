@@ -43,6 +43,11 @@ defmodule Ash.Type.Float do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @doc false
   def float(value) do
     case cast_input(value, []) do
@@ -129,6 +134,10 @@ defmodule Ash.Type.Float do
   def cast_input(value, _) do
     Ecto.Type.cast(:float, value)
   end
+
+  @impl true
+  def cast_from_untrusted_embedded(value, constraints),
+    do: cast_from_embedded(value, constraints)
 
   @impl true
   def cast_stored(nil, _), do: {:ok, nil}

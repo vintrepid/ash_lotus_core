@@ -28,8 +28,8 @@ defmodule Ash.Actions.Aggregate do
            Ash.Resource.Info.primary_action!(query.resource, :read).name}
 
       {_name, _kind, agg_opts} ->
-        authorize? =
-          Keyword.get(agg_opts, :authorize?, true) && opts[:authorize?]
+        # `authorize?: nil` is the same as not giving the option
+        authorize? = agg_opts[:authorize?] != false && opts[:authorize?]
 
         {authorize?,
          agg_opts[:read_action] || opts[:read_action] || agg_opts[:action] || opts[:action] ||
@@ -202,7 +202,8 @@ defmodule Ash.Actions.Aggregate do
           Ash.Query.for_read(target_resource, read_action, %{},
             actor: opts[:actor],
             tenant: opts[:tenant],
-            authorize?: true
+            authorize?: true,
+            context: Map.delete(query.context || %{}, :private)
           )
 
         case Ash.Can.evaluate_field_policies(subject, query.domain, opts[:actor], [field_name],

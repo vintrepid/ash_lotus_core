@@ -79,6 +79,11 @@ defmodule Ash.Type.Keyword do
   @impl true
   def constraints, do: @constraints
 
+  @constraints_schema Spark.Options.new!(@constraints)
+
+  @impl true
+  def constraints_schema, do: @constraints_schema
+
   @impl true
   def storage_type(_), do: :map
 
@@ -140,6 +145,10 @@ defmodule Ash.Type.Keyword do
 
   @impl true
   def init(constraints), do: Ash.Type.CompositeTypeHelpers.init_fields(constraints)
+
+  @impl true
+  def storage_stability(constraints),
+    do: Ash.Type.CompositeTypeHelpers.storage_stability(constraints)
 
   @impl true
   def cast_input("", _), do: {:ok, nil}

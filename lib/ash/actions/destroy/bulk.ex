@@ -109,7 +109,8 @@ defmodule Ash.Actions.Destroy.Bulk do
 
         {query, opts} =
           if query.__validated_for_action__ do
-            {query, opts}
+            # The query is already built, so only the options are resolved
+            {query, Ash.Actions.Helpers.set_opts_for_built_query(opts, domain, query)}
           else
             {query, opts} = Ash.Actions.Helpers.set_context_and_get_opts(domain, query, opts)
 
@@ -1419,6 +1420,9 @@ defmodule Ash.Actions.Destroy.Bulk do
     end)
   end
 
+  # The atomic destroy never reads the records it destroys, so a read policy that can only
+  # be decided against them (a runtime check) must forbid it, rather than come back as a
+  # hook on the query that nothing would run. This is what `Ash.Actions.Update.Bulk` does.
   defp authorize_bulk_query(query, atomic_changeset, opts) do
     if opts[:authorize?] && opts[:authorize_query?] && Ash.Actions.Helpers.authorizers?(query) do
       case Ash.can(query, opts[:actor],
@@ -1428,7 +1432,8 @@ defmodule Ash.Actions.Destroy.Bulk do
              filter_with: opts[:authorize_query_with] || opts[:authorize_with] || :filter,
              run_queries?: false,
              maybe_is: false,
-             alter_source?: true
+             alter_source?: true,
+             no_check?: true
            ) do
         {:ok, true} ->
           {:ok, query}
