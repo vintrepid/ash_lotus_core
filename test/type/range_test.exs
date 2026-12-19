@@ -7,6 +7,39 @@ defmodule Ash.Type.RangeTest do
 
   alias Ash.Range
 
+  defmodule Booking do
+    @moduledoc false
+    use Ash.Resource,
+      domain: Ash.Test.Domain,
+      data_layer: Ash.DataLayer.Ets,
+      validate_domain_inclusion?: false
+
+    attributes do
+      uuid_primary_key :id
+
+      attribute :required, Ash.Type.Range,
+        constraints: [inner_type: :integer, lower: [required?: true]],
+        public?: true
+
+      attribute :inclusive, Ash.Type.Range,
+        constraints: [inner_type: :naive_datetime, upper: [inclusive?: true]],
+        public?: true
+
+      attribute :gridded, Ash.Type.Range,
+        constraints: [inner_type: :integer, resolution: 5],
+        public?: true
+
+      attribute :limited, Ash.Type.Range,
+        constraints: [inner_type: :integer, lower: [limit: 10]],
+        public?: true
+    end
+
+    actions do
+      default_accept :*
+      defaults [:create]
+    end
+  end
+
   {:ok, constraints} =
     Ash.Type.init(Ash.Type.Range,
       inner_type: :datetime,
@@ -184,6 +217,26 @@ defmodule Ash.Type.RangeTest do
 
     defp apply!(range, constraints),
       do: Ash.Type.apply_constraints(Ash.Type.Range, range, constraints)
+
+    test "a changeset error fills in the message's vars" do
+      cases = [
+        {:required, %{lower: nil, upper: 5}, "range must have a :lower bound", [bound: :lower]},
+        {:inclusive, %{lower: ~N[2026-01-01 00:00:00], upper: ~N[2026-01-02 00:00:00]},
+         ~s(range :upper bound must be "inclusive"), [bound: :upper, required: "inclusive"]},
+        {:gridded, %{lower: 3, upper: 10}, "range :lower bound must be on the grid",
+         [bound: :lower, resolution: 5]},
+        {:limited, %{lower: 5, upper: 20}, "range :lower bound must be within its limit 10",
+         [bound: :lower, limit: 10]}
+      ]
+
+      for {attribute, input, message, vars} <- cases do
+        changeset =
+          Ash.Changeset.for_create(Booking, :create, %{attribute => input})
+
+        assert [%{field: ^attribute, vars: ^vars} = error] = changeset.errors
+        assert Exception.message(error) =~ message
+      end
+    end
 
     test "a required bound must be there" do
       constraints = init!(inner_type: :integer, lower: [required?: true])
@@ -737,7 +790,7 @@ defmodule Ash.Type.RangeTest do
                )
 
       assert error[:message] =~ "must be on the grid of its resolution"
-      assert error[:vars][:bound] == :lower
+      assert error[:bound] == :lower
 
       assert {:error, _} =
                apply!(
@@ -1216,6 +1269,116 @@ defmodule Ash.Type.RangeTest do
                %Range{lower: ~U[2026-01-31 00:00:00Z], upper: ~U[2026-02-01 00:00:00Z]},
                %Range{lower: ~U[2026-02-01 00:00:00Z], upper: ~U[2026-03-01 00:00:00Z]}
              )
+    end
+  end
+
+  describe "embedded" do
+    test "a range is dumped to a JSON-safe map and cast back" do
+      range = %Range{lower: @lower, upper: @upper, bounds: :"[)"}
+
+      assert {:ok, dumped} = Ash.Type.dump_to_embedded(Ash.Type.Range, range, @constraints)
+
+      assert dumped == %{
+               "lower" => @lower,
+               "upper" => @upper,
+               "bounds" => "[)"
+             }
+
+      json = dumped |> Jason.encode!() |> Jason.decode!()
+
+      assert {:ok, ^range} = Ash.Type.cast_from_embedded(Ash.Type.Range, json, @constraints)
+    end
+
+    test "an unbounded end is dumped as nil" do
+      range = %Range{lower: 3, upper: nil, bounds: :"[)"}
+
+      assert {:ok, %{"lower" => 3, "upper" => nil, "bounds" => "[)"}} =
+               Ash.Type.dump_to_embedded(Ash.Type.Range, range, @int_constraints)
+
+      assert {:ok, ^range} =
+               Ash.Type.cast_from_embedded(
+                 Ash.Type.Range,
+                 %{"lower" => 3, "upper" => nil, "bounds" => "[)"},
+                 @int_constraints
+               )
+    end
+
+    test "an empty range is dumped as an empty marker" do
+      assert {:ok, %{"empty" => true}} =
+               Ash.Type.dump_to_embedded(Ash.Type.Range, Range.empty(), @int_constraints)
+
+      assert {:ok, %Range{empty?: true}} =
+               Ash.Type.cast_from_embedded(
+                 Ash.Type.Range,
+                 %{"empty" => true},
+                 @int_constraints
+               )
+    end
+
+    test "a cast from embedded canonicalizes a discrete range" do
+      assert {:ok, %Range{lower: ~D[2026-01-01], upper: ~D[2026-01-11], bounds: :"[)"}} =
+               Ash.Type.cast_from_embedded(
+                 Ash.Type.Range,
+                 %{"lower" => "2026-01-01", "upper" => "2026-01-10", "bounds" => "[]"},
+                 @date_constraints
+               )
+    end
+
+    test "an array of ranges round-trips" do
+      ranges = [%Range{lower: 1, upper: 3}, Range.empty()]
+
+      assert {:ok, dumped} =
+               Ash.Type.dump_to_embedded({:array, Ash.Type.Range}, ranges,
+                 items: @int_constraints
+               )
+
+      assert {:ok, [%Range{lower: 1, upper: 3}, %Range{empty?: true}]} =
+               Ash.Type.cast_from_embedded({:array, Ash.Type.Range}, dumped,
+                 items: @int_constraints
+               )
+    end
+
+    test "an untrusted value is cast when it is a valid range" do
+      assert {:ok, %Range{lower: ~D[2026-01-01], upper: ~D[2026-02-01], bounds: :"[)"}} =
+               Ash.Type.cast_from_untrusted_embedded(
+                 Ash.Type.Range,
+                 %{"lower" => "2026-01-01", "upper" => "2026-02-01", "bounds" => "[)"},
+                 @date_constraints
+               )
+    end
+
+    test "an untrusted value that is not the embedded format is refused" do
+      for value <- [
+            "[1,3)",
+            [1, 3],
+            %{"lower" => 1, "upper" => 3},
+            %{"lower" => 1, "upper" => 3, "bounds" => "<>"},
+            %{"lower" => "one", "upper" => 3, "bounds" => "[)"},
+            %{"empty" => false},
+            %{"empty" => true, "lower" => 1}
+          ] do
+        refute match?(
+                 {:ok, _},
+                 Ash.Type.cast_from_untrusted_embedded(Ash.Type.Range, value, @int_constraints)
+               ),
+               "expected #{inspect(value)} to be refused"
+      end
+    end
+
+    test "an untrusted value must satisfy the constraints" do
+      assert {:error, _} =
+               Ash.Type.cast_from_untrusted_embedded(
+                 Ash.Type.Range,
+                 %{"lower" => 9, "upper" => 2, "bounds" => "[)"},
+                 @int_constraints
+               )
+
+      assert {:error, _} =
+               Ash.Type.cast_from_untrusted_embedded(
+                 Ash.Type.Range,
+                 %{"empty" => true},
+                 @int_constraints
+               )
     end
   end
 end
