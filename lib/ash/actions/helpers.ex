@@ -1103,6 +1103,34 @@ defmodule Ash.Actions.Helpers do
     end)
   end
 
+  @doc false
+  # The attributes to load onto the records a bulk action wrote. The data layer can
+  # return attributes beyond the select, e.g. one that isn't selected by default, so
+  # every attribute a record holds is loaded too. Field policies only apply to the
+  # attributes the load selects, and any other attribute would be returned unchecked.
+  def written_records_select(resource, records, select) do
+    select =
+      if select do
+        List.wrap(select)
+      else
+        resource |> Ash.Resource.Info.public_attributes() |> Enum.map(& &1.name)
+      end
+
+    held =
+      case records do
+        [record | _] ->
+          resource
+          |> Ash.Resource.Info.attributes()
+          |> Enum.map(& &1.name)
+          |> Enum.filter(&Ash.Resource.selected?(record, &1))
+
+        [] ->
+          []
+      end
+
+    Enum.uniq(select ++ held)
+  end
+
   defp select_selected(query, []), do: query
 
   defp select_selected(query, result) do
@@ -1199,8 +1227,44 @@ defmodule Ash.Actions.Helpers do
         _, record ->
           record
       end)
+      |> refer_forbidden_keyset(record, query_or_changeset)
     end
   end
+
+  # The keyset of a record is built before its fields are restricted, so it can hold a
+  # value that has just been hidden from the actor. Only a record that had a field
+  # hidden can hold one.
+  defp refer_forbidden_keyset(
+         %{__metadata__: %{keyset: keyset}} = restricted,
+         original,
+         %Ash.Query{} = query
+       )
+       when not is_nil(keyset) do
+    if any_field_hidden?(original) do
+      [restricted] =
+        Ash.Page.Keyset.refer_forbidden(
+          [restricted],
+          query.resource,
+          query.sort,
+          query.sort_input_indices
+        )
+
+      restricted
+    else
+      restricted
+    end
+  end
+
+  defp refer_forbidden_keyset(restricted, _original, _query_or_changeset), do: restricted
+
+  defp any_field_hidden?(%{calculations: calculations}) when is_map(calculations) do
+    Enum.any?(calculations, fn
+      {{:__ash_fields_are_visible__, _fields}, visible?} -> !visible?
+      _ -> false
+    end)
+  end
+
+  defp any_field_hidden?(_record), do: false
 
   defp replace_dynamic_loads(record, _, :aggregate, _), do: record
 
