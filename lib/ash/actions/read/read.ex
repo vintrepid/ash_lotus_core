@@ -1247,14 +1247,6 @@ defmodule Ash.Actions.Read do
   @doc false
   def cleanup_field_auth(records, query, top_level? \\ true)
 
-  def cleanup_field_auth(
-        records,
-        %{context: %{private: %{loading_relationship?: true}}},
-        _top_level?
-      ) do
-    records
-  end
-
   def cleanup_field_auth(nil, _query, _top_level?), do: nil
   def cleanup_field_auth([], _query, _top_level?), do: []
   def cleanup_field_auth(%Ash.NotLoaded{} = not_loaded, _query, _top_level?), do: not_loaded
@@ -1279,18 +1271,6 @@ defmodule Ash.Actions.Read do
         Helpers.restrict_field_access(records, query)
       end
 
-    records =
-      Enum.reduce(query.load, records, fn {name, related_query}, records ->
-        Enum.map(records, fn record ->
-          case record do
-            %Ash.ForbiddenField{} -> record
-            %Ash.NotLoaded{} -> record
-            nil -> record
-            record -> Map.update!(record, name, &cleanup_field_auth(&1, related_query, false))
-          end
-        end)
-      end)
-
     # Ensure loadable attributes are included in load_through for cleanup,
     # even if they weren't explicitly in the query's load_through.
     # This matches what load_through_attributes does dynamically.
@@ -1303,6 +1283,23 @@ defmodule Ash.Actions.Read do
       |> Enum.map(& &1.name)
       |> Enum.reduce(query.load_through[:attribute] || %{}, fn name, acc ->
         Map.put_new(acc, name, [])
+      end)
+
+    # Direct embedded resource attributes are cleaned up in one batch. Only check
+    # `resource?/1` (not `embedded_type?/1`) so NewTypes wrapping an embedded resource
+    # stay on the `Ash.Type.rewrite` path below.
+    #
+    # Relationships are not cleaned up here, because the reads that load them restrict
+    # the fields of their own results.
+    {embedded_loads, attribute_load_through} =
+      Enum.split_with(attribute_load_through, fn {name, _further_load} ->
+        Ash.Resource.Info.resource?(Ash.Resource.Info.attribute(resource, name).type)
+      end)
+
+    records =
+      Enum.reduce(embedded_loads, records, fn {name, further_load}, records ->
+        type = Ash.Resource.Info.attribute(resource, name).type
+        cleanup_embedded_field_auth(records, name, type, further_load)
       end)
 
     records =
@@ -1406,6 +1403,37 @@ defmodule Ash.Actions.Read do
     |> List.wrap()
     |> cleanup_field_auth(query, top_level?)
     |> Enum.at(0)
+  end
+
+  defguardp is_skipped_for_cleanup(value)
+            when is_nil(value) or is_struct(value, Ash.NotLoaded) or
+                   is_struct(value, Ash.ForbiddenField)
+
+  # Cleans up an embedded attribute across all `records` in one call, so that the query
+  # used to clean it up is only built once.
+  defp cleanup_embedded_field_auth(records, name, type, further_load) do
+    records
+    |> Enum.reject(&(is_skipped_for_cleanup(&1) || is_skipped_for_cleanup(Map.fetch!(&1, name))))
+    |> Enum.map(&Map.fetch!(&1, name))
+    |> case do
+      [] ->
+        records
+
+      values ->
+        cleaned = cleanup_field_auth(values, Ash.Query.load(type, further_load), false)
+
+        {records, []} =
+          Enum.map_reduce(records, cleaned, fn record, cleaned ->
+            if is_skipped_for_cleanup(record) || is_skipped_for_cleanup(Map.fetch!(record, name)) do
+              {record, cleaned}
+            else
+              [value | cleaned] = cleaned
+              {Map.put(record, name, value), cleaned}
+            end
+          end)
+
+        records
+    end
   end
 
   defp agg_refs(query, calculations_in_query) do
@@ -2992,10 +3020,10 @@ defmodule Ash.Actions.Read do
     defp restore_loads(query, previous, _initial_data), do: merge_loads(query, query, previous)
   else
     defp restore_loads(query, previous, initial_data) do
-      cond do
-        initial_data -> Map.merge(query, previous)
-        query.context[:loading_relationships?] -> merge_loads(query, previous, query)
-        true -> merge_loads(query, query, previous)
+      if initial_data do
+        Map.merge(query, previous)
+      else
+        merge_loads(query, query, previous)
       end
     end
   end
