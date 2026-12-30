@@ -453,17 +453,19 @@ defmodule Ash.Actions.Read do
             Ash.Query.ensure_selected(query, source_fields)
           end
 
-        {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
-
         if opts[:data_layer_query?] do
+          # The query may be loaded much later, in another process, or never. So the limiter
+          # belongs to each `load`, and one we were given can't be held on to.
           data_layer_query(
-            query,
+            clear_async_limiter(query),
             calculations_at_runtime,
             calculations_in_query,
             source_fields,
             opts
           )
         else
+          {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
+
           try do
             data_result =
               if opts[:initial_data] do
@@ -1195,52 +1197,60 @@ defmodule Ash.Actions.Read do
          calculations_in_query,
          opts
        ) do
-    with {:ok, records} <-
-           load_through_attributes(
-             records,
-             %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
-             query.domain,
-             opts[:actor],
-             opts[:tracer],
-             opts[:authorize?]
-           ),
-         {:ok, records} <- load_relationships(records, query, opts),
-         {:ok, records} <-
-           Ash.Actions.Read.Calculations.run(
-             records,
-             query,
-             calculations_at_runtime,
-             calculations_in_query
-           ),
-         {:ok, records} <-
-           load_through_attributes(
-             records,
-             %{
-               query
-               | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
-                 load_through: Map.drop(query.load_through || %{}, [:attribute, :aggregate])
-             },
-             query.domain,
-             opts[:actor],
-             opts[:tracer],
-             opts[:authorize?],
-             false
-           ) do
-      records =
-        records
-        |> Helpers.restrict_field_access(query)
-        |> add_read_metadata(query)
-        |> attach_fields(nil, initial_query, query, false)
-        |> cleanup_field_auth(query)
-        |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
+    {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
 
-      {:ok, records}
-    else
-      {:error, %Ash.Query{errors: errors} = query} ->
-        {:error, Ash.Error.to_error_class(errors, query: query)}
+    try do
+      with {:ok, records} <-
+             load_through_attributes(
+               records,
+               %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
+               query.domain,
+               opts[:actor],
+               opts[:tracer],
+               opts[:authorize?]
+             ),
+           {:ok, records} <- load_relationships(records, query, opts),
+           {:ok, records} <-
+             Ash.Actions.Read.Calculations.run(
+               records,
+               query,
+               calculations_at_runtime,
+               calculations_in_query
+             ),
+           {:ok, records} <-
+             load_through_attributes(
+               records,
+               %{
+                 query
+                 | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
+                   load_through: Map.drop(query.load_through || %{}, [:attribute, :aggregate])
+               },
+               query.domain,
+               opts[:actor],
+               opts[:tracer],
+               opts[:authorize?],
+               false
+             ) do
+        records =
+          records
+          |> Helpers.restrict_field_access(query)
+          |> add_read_metadata(query)
+          |> attach_fields(nil, initial_query, query, false)
+          |> cleanup_field_auth(query)
+          |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
 
-      {:error, error} ->
-        {:error, Ash.Error.to_error_class(error, query: query)}
+        {:ok, records}
+      else
+        {:error, %Ash.Query{errors: errors} = query} ->
+          {:error, Ash.Error.to_error_class(errors, query: query)}
+
+        {:error, error} ->
+          {:error, Ash.Error.to_error_class(error, query: query)}
+      end
+    after
+      if stop? do
+        Agent.stop(query.context[:private][:async_limiter])
+      end
     end
   end
 
@@ -1515,9 +1525,8 @@ defmodule Ash.Actions.Read do
     end)
   end
 
-  defp clear_async_limiter(%{context: %{private: %{async_limiter: async_limiter}}} = query)
-       when is_pid(async_limiter) do
-    put_in(query.context.private.async_limiter, nil)
+  defp clear_async_limiter(%{context: %{private: private}} = query) do
+    put_in(query.context.private, Map.drop(private, [:async_limiter, :max_concurrency]))
   end
 
   defp clear_async_limiter(query), do: query
@@ -1532,16 +1541,27 @@ defmodule Ash.Actions.Read do
   end
 
   def add_async_limiter(query, calculations_at_runtime, opts) do
-    if Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
-         !Application.get_env(:ash, :disable_async?) do
-      {:ok, limiter} =
-        Ash.Actions.Read.AsyncLimiter.start_link(
-          opts[:max_concurrency] || System.schedulers_online() * 2
-        )
+    max_concurrency = opts[:max_concurrency] || query.context[:private][:max_concurrency]
 
-      {Ash.Query.set_context(query, %{private: %{async_limiter: limiter}}), true}
-    else
-      {query, false}
+    cond do
+      Application.get_env(:ash, :disable_async?) ->
+        {query, false}
+
+      Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 ->
+        {:ok, limiter} =
+          Ash.Actions.Read.AsyncLimiter.start_link(
+            max_concurrency || System.schedulers_online() * 2
+          )
+
+        {Ash.Query.set_context(query, %{private: %{async_limiter: limiter}}), true}
+
+      max_concurrency ->
+        # Nothing to run concurrently here, but a nested read may start a limiter of its own,
+        # and it has to respect the limit this read was given.
+        {Ash.Query.set_context(query, %{private: %{max_concurrency: max_concurrency}}), false}
+
+      true ->
+        {query, false}
     end
   end
 
