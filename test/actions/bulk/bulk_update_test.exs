@@ -234,6 +234,50 @@ defmodule Ash.Test.Actions.BulkUpdateTest do
     end
   end
 
+  defmodule AtomicOnlyNotEqual do
+    use Ash.Resource.Validation
+
+    @impl true
+    def init(opts) do
+      if is_atom(opts[:attribute]), do: {:ok, opts}, else: {:error, "attribute must be an atom"}
+    end
+
+    @impl true
+    def atomic(_changeset, opts, _context) do
+      {:atomic, [opts[:attribute]], expr(^atomic_ref(opts[:attribute]) == ^opts[:value]),
+       expr(
+         error(^Ash.Error.Changes.InvalidAttribute, %{
+           field: ^opts[:attribute],
+           value: ^atomic_ref(opts[:attribute]),
+           message: "is not allowed",
+           vars: %{}
+         })
+       )}
+    end
+  end
+
+  defmodule BatchSetTitle2 do
+    use Ash.Resource.Change
+
+    @impl true
+    def change(changeset, opts, _) do
+      Ash.Changeset.force_change_attribute(changeset, :title2, opts[:value])
+    end
+
+    @impl true
+    def batch_change(changesets, opts, context) do
+      send(self(), {:batch_change, length(changesets)})
+      Enum.map(changesets, &change(&1, opts, context))
+    end
+  end
+
+  defmodule NeverAtomicValidation do
+    use Ash.Resource.Validation
+
+    @impl true
+    def atomic(_, _, _), do: {:not_atomic, "some reason"}
+  end
+
   defmodule CopyTitleToStatusChange do
     @moduledoc false
     use Ash.Resource.Change
@@ -401,6 +445,39 @@ defmodule Ash.Test.Actions.BulkUpdateTest do
           title = Ash.Changeset.get_attribute(changeset, :title)
           Ash.Changeset.force_change_attribute(changeset, :title, title <> "_stuff")
         end
+      end
+
+      update :update_with_atomic_only_validation do
+        validate {AtomicOnlyNotEqual, attribute: :title2, value: "forbidden"}
+      end
+
+      update :update_with_atomic_only_condition do
+        validate attribute_equals(:title, "title1"),
+          where: [{AtomicOnlyNotEqual, attribute: :title2, value: "skipped"}]
+      end
+
+      update :update_with_templated_validation do
+        argument :left, :string
+        argument :right, :string
+
+        validate argument_equals(:left, arg(:right))
+      end
+
+      update :update_with_templated_condition do
+        argument :left, :string
+        argument :right, :string
+
+        validate attribute_equals(:title, "never"),
+          where: [argument_equals(:left, arg(:right))]
+      end
+
+      update :update_with_context_templated_batch_change do
+        require_atomic? false
+        change {BatchSetTitle2, value: context(:new_title2)}
+      end
+
+      update :update_with_never_atomic_validation do
+        validate NeverAtomicValidation
       end
 
       update :update_with_argument do
@@ -1326,6 +1403,117 @@ defmodule Ash.Test.Actions.BulkUpdateTest do
              |> Map.update!(:records, fn records ->
                Enum.sort_by(records, & &1.title)
              end)
+  end
+
+  test "an atomic-only validation with options runs with the stream strategy" do
+    post = Ash.create!(Post, %{title: "title1"}, authorize?: false)
+
+    update = fn title2 ->
+      Ash.bulk_update([post], :update_with_atomic_only_validation, %{title2: title2},
+        resource: Post,
+        strategy: :stream,
+        return_records?: true,
+        return_errors?: true,
+        authorize?: false
+      )
+    end
+
+    assert %Ash.BulkResult{status: :success, records: [%{title2: "allowed"}]} = update.("allowed")
+    assert %Ash.BulkResult{status: :error, errors: [error]} = update.("forbidden")
+    assert Exception.message(error) =~ "is not allowed"
+  end
+
+  test "an atomic-only validation with options can be a condition with the stream strategy" do
+    post = Ash.create!(Post, %{title: "title2"}, authorize?: false)
+
+    update = fn title2 ->
+      Ash.bulk_update([post], :update_with_atomic_only_condition, %{title2: title2},
+        resource: Post,
+        strategy: :stream,
+        return_errors?: true,
+        authorize?: false
+      )
+    end
+
+    assert %Ash.BulkResult{status: :success} = update.("skipped")
+    assert %Ash.BulkResult{status: :error, errors: [error]} = update.("validated")
+    assert Exception.message(error) =~ "must equal"
+  end
+
+  for strategy <- [:atomic, :stream] do
+    test "validation options are templated with the #{strategy} strategy" do
+      post = Ash.create!(Post, %{title: "title"}, authorize?: false)
+
+      update = fn left, right ->
+        Ash.bulk_update(
+          [post],
+          :update_with_templated_validation,
+          %{left: left, right: right},
+          resource: Post,
+          strategy: unquote(strategy),
+          return_errors?: true,
+          authorize?: false
+        )
+      end
+
+      assert %Ash.BulkResult{status: :success} = update.("same", "same")
+      assert %Ash.BulkResult{status: :error, errors: [error]} = update.("same", "different")
+      assert Exception.message(error) =~ ~s(must equal "different")
+    end
+
+    test "validation condition options are templated with the #{strategy} strategy" do
+      post = Ash.create!(Post, %{title: "title"}, authorize?: false)
+
+      update = fn left, right ->
+        Ash.bulk_update(
+          [post],
+          :update_with_templated_condition,
+          %{left: left, right: right},
+          resource: Post,
+          strategy: unquote(strategy),
+          return_errors?: true,
+          authorize?: false
+        )
+      end
+
+      assert %Ash.BulkResult{status: :success} = update.("same", "different")
+      assert %Ash.BulkResult{status: :error, errors: [error]} = update.("same", "same")
+      assert Exception.message(error) =~ ~s(must equal "never")
+    end
+  end
+
+  test "a validation that cannot be made atomic is an error with the stream strategy" do
+    post = Ash.create!(Post, %{title: "title"}, authorize?: false)
+
+    assert %Ash.BulkResult{status: :error, errors: [error]} =
+             Ash.bulk_update([post], :update_with_never_atomic_validation, %{title2: "new"},
+               resource: Post,
+               strategy: :stream,
+               return_errors?: true,
+               authorize?: false
+             )
+
+    assert Exception.message(error) =~ "must be run atomically, but it could not be: some reason"
+  end
+
+  test "a batch change with options templated from context is run once for each record" do
+    posts = for i <- 1..3, do: Ash.create!(Post, %{title: "title#{i}"}, authorize?: false)
+
+    assert %Ash.BulkResult{status: :success, records: records} =
+             Ash.bulk_update(posts, :update_with_context_templated_batch_change, %{},
+               resource: Post,
+               strategy: :stream,
+               context: %{new_title2: "from context"},
+               return_records?: true,
+               return_errors?: true,
+               authorize?: false
+             )
+
+    assert Enum.map(records, & &1.title2) == List.duplicate("from context", 3)
+    assert Enum.sort(Enum.map(records, & &1.id)) == Enum.sort(Enum.map(posts, & &1.id))
+
+    for _ <- 1..3, do: assert_received({:batch_change, 1})
+    refute_received {:batch_change, _}
   end
 
   test "manual updates are supported" do

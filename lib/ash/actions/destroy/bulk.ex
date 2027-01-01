@@ -330,24 +330,16 @@ defmodule Ash.Actions.Destroy.Bulk do
                 Enum.any?(
                   action.changes ++
                     Ash.Resource.Info.changes(atomic_changeset.resource, :destroy),
-                  fn
-                    %{change: {module, change_opts}} ->
-                      module.has_after_batch?() &&
-                        Ash.Resource.Change.batch_callbacks?(
-                          module,
-                          query,
-                          Ash.Actions.Update.Bulk.change_callback_opts(
-                            module,
-                            change_opts,
-                            opts[:actor],
-                            atomic_changeset
-                          ),
-                          context
-                        )
-
-                    _ ->
-                      false
-                  end
+                  &match?(
+                    {:ok, _, _},
+                    Ash.Actions.Update.Bulk.after_batch_hook(
+                      &1,
+                      atomic_changeset,
+                      query,
+                      context,
+                      opts[:actor]
+                    )
+                  )
                 )
 
               result =
@@ -2102,6 +2094,8 @@ defmodule Ash.Actions.Destroy.Bulk do
        ) do
     batch =
       Enum.map(batch, fn changeset ->
+        changeset = Ash.Changeset.add_atomic_validations(changeset, opts[:actor], [])
+
         if changeset.valid? do
           {changeset, %{notifications: new_notifications}} =
             Ash.Changeset.run_before_actions(changeset)
